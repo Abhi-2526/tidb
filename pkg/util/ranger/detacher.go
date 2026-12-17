@@ -986,6 +986,10 @@ func (d *rangeDetacher) detachDNFCondAndBuildRangeForIndex(
 					columnValues[0] = nil
 				}
 			}
+			if i > 0 {
+				// This item only fixes the first column, so the other columns are not constant across the OR.
+				clear(columnValues[1:])
+			}
 			if minAccessConds == -1 || minAccessConds > 1 {
 				minAccessConds = 1
 			}

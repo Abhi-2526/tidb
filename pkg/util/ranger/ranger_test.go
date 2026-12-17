@@ -2633,6 +2633,56 @@ func TestMinAccessCondsForDNFCond(t *testing.T) {
 	}
 }
 
+// TestDNFColumnValues checks that an index column is constant for an OR condition only when
+// every OR branch fixes it to the same value (issue #74871).
+func TestDNFColumnValues(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	testKit := testkit.NewTestKit(t, store)
+	testKit.MustExec("use test")
+	testKit.MustExec("drop table if exists t")
+	testKit.MustExec("create table t(a int, b int, c int, index ibc(b, c))")
+
+	tests := []struct {
+		exprStr   string
+		constCols []bool
+	}{
+		{"(b = 1 and c = 1) or b = 2", []bool{false, false}},
+		{"b = 2 or (b = 1 and c = 1)", []bool{false, false}},
+		{"(b = 1 and c = 1) or (b = 2 and c = 1)", []bool{false, true}},
+		{"(b = 1 and c = 1) or b = 1", []bool{true, false}},
+		{"(b = 1 and c = 1) or (b = 2 and c > 5)", []bool{false, false}},
+		{"b = 1 or b = 1", []bool{true, false}},
+	}
+
+	ctx := context.Background()
+	for _, tt := range tests {
+		t.Run(tt.exprStr, func(t *testing.T) {
+			sctx := testKit.Session()
+			stmts, err := session.Parse(sctx, "select * from t where "+tt.exprStr)
+			require.NoError(t, err)
+			ret := &plannercore.PreprocessorReturn{}
+			nodeW := resolve.NewNodeW(stmts[0])
+			require.NoError(t, plannercore.Preprocess(ctx, sctx, nodeW, plannercore.WithPreprocessorReturn(ret)))
+			p, err := plannercore.BuildLogicalPlanForTest(ctx, sctx, nodeW, ret.InfoSchema)
+			require.NoError(t, err)
+			selection := p.(base.LogicalPlan).Children()[0].(*logicalop.LogicalSelection)
+			tbl := selection.Children()[0].(*logicalop.DataSource).TableInfo
+			conds := make([]expression.Expression, len(selection.Conditions))
+			for i, cond := range selection.Conditions {
+				conds[i] = expression.PushDownNot(sctx.GetExprCtx(), cond)
+			}
+			cols, lengths := plannerutil.IndexInfo2PrefixCols(tbl.Columns, selection.Schema().Columns, tbl.Indices[0])
+			res, err := ranger.DetachCondAndBuildRangeForIndex(sctx.GetRangerCtx(), conds, cols, lengths, 0)
+			require.NoError(t, err)
+			constCols := make([]bool, len(cols))
+			for i := range constCols {
+				constCols[i] = i < len(res.ColumnValues) && res.ColumnValues[i] != nil
+			}
+			require.Equal(t, tt.constCols, constCols)
+		})
+	}
+}
+
 func TestBinCollationRangeForIndex(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
